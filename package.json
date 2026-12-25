@@ -1,21 +1,10 @@
 {
-  "name": "youtubelive_localfiles",
-  "version": "2.0.0",
-  "description": "Servidor multi-usuario que retransmite el chat en vivo de YouTube (mensajes, Super Chats, Super Stickers y membresías) a TurboWarp por WebSocket.",
-  "main": "server.js",
-  "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
-    "start": "node server.js"
-  },
-  "engines": {
-    "node": ">=18.0.0"
-  },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
-  "type": "commonjs",
+  "name": "ytchat-vercel",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
   "dependencies": {
-    "ws": "^8.21.3",
-    "youtubei.js": "^18.0.0"
+    "ws": "^8.23.0",
+    "youtube-chat": "2.2.0"
   }
 }
