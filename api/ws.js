@@ -11,16 +11,31 @@ const MAX_ERRORS = 5;      // errores seguidos antes de soltar un directo
 const rooms = new Map();
 
 // ---------- Lector del chat: API interna de YouTube, sin librerías ni clave ----------
-const CLIENT = { clientName: 'WEB', clientVersion: '2.20261201.00.00', hl: 'en', gl: 'US' };
+// Mismos datos que envía youtube.com (versión tomada de la librería youtubei.js 18.3.0)
+const CLIENT = { clientName: 'WEB', clientVersion: '2.20260623.01.00', hl: 'en', gl: 'US' };
+const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36';
 
-async function youtube(endpoint, body) {
+async function youtube(endpoint, body, visitorData) {
+  const headers = {
+    'Content-Type': 'application/json',
+    'Accept-Language': 'en-US',
+    'User-Agent': USER_AGENT,
+    Origin: 'https://www.youtube.com',
+    'X-Youtube-Client-Name': '1',
+    'X-Youtube-Client-Version': CLIENT.clientVersion
+  };
+  if (visitorData) headers['X-Goog-Visitor-Id'] = visitorData;
+  const client = visitorData ? { ...CLIENT, visitorData } : CLIENT;
   const res = await fetch('https://www.youtube.com/youtubei/v1/' + endpoint + '?prettyPrint=false', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'Accept-Language': 'en-US', Cookie: 'SOCS=CAI' },
-    body: JSON.stringify({ context: { client: CLIENT }, ...body }),
+    headers,
+    body: JSON.stringify({ context: { client }, ...body }),
     signal: AbortSignal.timeout(10000)
   });
-  if (!res.ok) throw new Error('YouTube answered HTTP ' + res.status);
+  if (!res.ok) {
+    const info = await res.json().catch(() => null);
+    throw new Error(`YouTube answered HTTP ${res.status} in ${endpoint}: ${info?.error?.message ?? 'no details'}`);
+  }
   return res.json();
 }
 
@@ -31,10 +46,13 @@ async function findChat(videoId) {
   if (chat.isReplay) throw new Error('the stream has already ended');
   // La segunda opción del menú es "todos los mensajes"; la primera filtra algunos
   const all = chat.header?.liveChatHeaderRenderer?.viewSelector?.sortFilterSubMenuRenderer?.subMenuItems?.[1];
-  const token = all?.continuation?.reloadContinuationData?.continuation
-    ?? chat.continuations?.[0]?.reloadContinuationData?.continuation;
-  if (!token) throw new Error('YouTube did not send the chat token');
-  return token;
+  const tokens = [
+    all?.continuation?.reloadContinuationData?.continuation,
+    chat.continuations?.[0]?.reloadContinuationData?.continuation
+  ].filter(Boolean);
+  if (!tokens.length) throw new Error('YouTube did not send the chat token');
+  // YouTube espera que las siguientes peticiones lleven la misma identidad de visitante
+  return { tokens, visitorData: data.responseContext?.visitorData };
 }
 
 function toComment(action) {
@@ -65,10 +83,21 @@ class LiveChat extends EventEmitter {
     this.stopped = false;
   }
 
+  // Primera lectura: si YouTube rechaza un token, se prueba el siguiente
+  async connect() {
+    const { tokens, visitorData } = await findChat(this.videoId);
+    this.visitorData = visitorData;
+    let failure;
+    for (const token of tokens) {
+      this.token = token;
+      try { return await this.read(); } catch (err) { failure = err; }
+    }
+    throw failure;
+  }
+
   async start() {
     try {
-      this.token = await findChat(this.videoId);
-      await this.read();
+      await this.connect();
     } catch (err) {
       this.emit('error', err);
       return false;
@@ -78,7 +107,7 @@ class LiveChat extends EventEmitter {
   }
 
   async read() {
-    const data = await youtube('live_chat/get_live_chat', { continuation: this.token });
+    const data = await youtube('live_chat/get_live_chat', { continuation: this.token }, this.visitorData);
     if (this.stopped) return;
     const chat = data.continuationContents?.liveChatContinuation;
     const next = chat?.continuations?.[0];
@@ -110,13 +139,16 @@ class LiveChat extends EventEmitter {
 // Abre /api/ws?v=ID_DEL_DIRECTO en el navegador para ver si YouTube responde
 const server = http.createServer(async (req, res) => {
   const v = new URL(req.url, 'http://x').searchParams.get('v');
-  let text = 'Servidor YTLiveChat activo (v2)';
+  let text = 'Servidor YTLiveChat activo (v3)';
   if (v) {
     try {
       const id = parseVideoId(v);
       if (!id) throw new Error('invalid video ID');
-      await findChat(id);
-      text = 'OK: chat encontrado';
+      const chat = new LiveChat(id);
+      let count = 0;
+      chat.on('chat', () => count++);
+      await chat.connect();
+      text = `OK: chat leído, ${count} mensajes recientes`;
     } catch (err) {
       text = 'error: ' + err.message;
     }
