@@ -1,9 +1,7 @@
 // Servidor de YTLiveChat para Vercel. Dirección: wss://TU-PROYECTO.vercel.app/api/ws
 import http from 'node:http';
 import { WebSocketServer, WebSocket } from 'ws';
-import youtubeChat from 'youtube-chat';
-
-const { LiveChat } = youtubeChat;
+import { EventEmitter } from 'node:events';
 
 const POLL_MS = 2000;      // cada cuánto se pregunta a YouTube (menos = más consumo de CPU)
 const HISTORY = 100;       // mensajes guardados para quien entra o reconecta
@@ -12,9 +10,119 @@ const MAX_ERRORS = 5;      // errores seguidos antes de soltar un directo
 // Un solo lector de YouTube por video, compartido por todos sus oyentes
 const rooms = new Map();
 
-const server = http.createServer((req, res) => {
+// ---------- Lector del chat: API interna de YouTube, sin librerías ni clave ----------
+const CLIENT = { clientName: 'WEB', clientVersion: '2.20261201.00.00', hl: 'en', gl: 'US' };
+
+async function youtube(endpoint, body) {
+  const res = await fetch('https://www.youtube.com/youtubei/v1/' + endpoint + '?prettyPrint=false', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Accept-Language': 'en-US', Cookie: 'SOCS=CAI' },
+    body: JSON.stringify({ context: { client: CLIENT }, ...body }),
+    signal: AbortSignal.timeout(10000)
+  });
+  if (!res.ok) throw new Error('YouTube answered HTTP ' + res.status);
+  return res.json();
+}
+
+async function findChat(videoId) {
+  const data = await youtube('next', { videoId });
+  const chat = data.contents?.twoColumnWatchNextResults?.conversationBar?.liveChatRenderer;
+  if (!chat) throw new Error('this video has no live chat (not live, chat disabled, or blocked by YouTube)');
+  if (chat.isReplay) throw new Error('the stream has already ended');
+  // La segunda opción del menú es "todos los mensajes"; la primera filtra algunos
+  const all = chat.header?.liveChatHeaderRenderer?.viewSelector?.sortFilterSubMenuRenderer?.subMenuItems?.[1];
+  const token = all?.continuation?.reloadContinuationData?.continuation
+    ?? chat.continuations?.[0]?.reloadContinuationData?.continuation;
+  if (!token) throw new Error('YouTube did not send the chat token');
+  return token;
+}
+
+function toComment(action) {
+  const item = action.addChatItemAction?.item;
+  const r = item?.liveChatTextMessageRenderer
+    ?? item?.liveChatPaidMessageRenderer
+    ?? item?.liveChatPaidStickerRenderer
+    ?? item?.liveChatMembershipItemRenderer;
+  if (!r) return null;
+  const runs = r.message?.runs ?? r.headerSubtext?.runs ?? [];
+  const badges = (r.authorBadges ?? []).map((b) => b.liveChatAuthorBadgeRenderer?.icon?.iconType);
+  return {
+    id: r.id,
+    author: r.authorName?.simpleText ?? '',
+    message: runs.map((part) => part.text
+      ?? (part.emoji?.isCustomEmoji ? part.emoji.shortcuts?.[0] : part.emoji?.emojiId)
+      ?? '').join(''),
+    avatar: r.authorPhoto?.thumbnails?.at(-1)?.url ?? '',
+    isMod: badges.includes('MODERATOR'),
+    isOwner: badges.includes('OWNER')
+  };
+}
+
+class LiveChat extends EventEmitter {
+  constructor(videoId) {
+    super();
+    this.videoId = videoId;
+    this.stopped = false;
+  }
+
+  async start() {
+    try {
+      this.token = await findChat(this.videoId);
+      await this.read();
+    } catch (err) {
+      this.emit('error', err);
+      return false;
+    }
+    this.schedule();
+    return true;
+  }
+
+  async read() {
+    const data = await youtube('live_chat/get_live_chat', { continuation: this.token });
+    if (this.stopped) return;
+    const chat = data.continuationContents?.liveChatContinuation;
+    const next = chat?.continuations?.[0];
+    const token = (next?.invalidationContinuationData ?? next?.timedContinuationData ?? next?.reloadContinuationData)?.continuation;
+    for (const action of chat?.actions ?? []) {
+      const comment = toComment(action);
+      if (comment) this.emit('chat', comment);
+    }
+    if (token) this.token = token;
+    else this.emit('end');
+  }
+
+  // Espera a que termine una lectura antes de programar la siguiente
+  schedule() {
+    if (this.stopped) return;
+    this.timer = setTimeout(async () => {
+      try { await this.read(); } catch (err) { if (!this.stopped) this.emit('error', err); }
+      this.schedule();
+    }, POLL_MS);
+  }
+
+  stop() {
+    this.stopped = true;
+    clearTimeout(this.timer);
+  }
+}
+
+
+// Abre /api/ws?v=ID_DEL_DIRECTO en el navegador para ver si YouTube responde
+const server = http.createServer(async (req, res) => {
+  const v = new URL(req.url, 'http://x').searchParams.get('v');
+  let text = 'Servidor YTLiveChat activo (v2)';
+  if (v) {
+    try {
+      const id = parseVideoId(v);
+      if (!id) throw new Error('invalid video ID');
+      await findChat(id);
+      text = 'OK: chat encontrado';
+    } catch (err) {
+      text = 'error: ' + err.message;
+    }
+  }
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-  res.end('Servidor YTLiveChat activo');
+  res.end(text);
 });
 
 const wss = new WebSocketServer({ server, maxPayload: 2048 });
@@ -35,17 +143,6 @@ function parseVideoId(input) {
   return /^[\w-]{11}$/.test(text) ? text : null;
 }
 
-function toComment(item) {
-  return {
-    id: item.id,
-    author: item.author.name,
-    message: item.message.map((part) => part.text ?? part.emojiText ?? '').join(''),
-    avatar: item.author.thumbnail?.url ?? '',
-    isMod: item.isModerator,
-    isOwner: item.isOwner
-  };
-}
-
 function closeRoom(videoId) {
   const room = rooms.get(videoId);
   if (!room) return;
@@ -55,7 +152,7 @@ function closeRoom(videoId) {
 
 function createRoom(videoId) {
   const room = {
-    chat: new LiveChat({ liveId: videoId }, POLL_MS),
+    chat: new LiveChat(videoId),
     clients: new Set(),
     history: [],
     errors: 0,
@@ -64,8 +161,7 @@ function createRoom(videoId) {
   };
   rooms.set(videoId, room);
 
-  room.chat.on('chat', (item) => {
-    const data = toComment(item);
+  room.chat.on('chat', (data) => {
     if (room.history.some((old) => old.id === data.id)) return;
     room.history.push(data);
     if (room.history.length > HISTORY) room.history.shift();
@@ -83,6 +179,11 @@ function createRoom(videoId) {
       broadcast(room, { type: 'STATUS', videoId, status: 'error: ' + text });
       if (rooms.get(videoId) === room) closeRoom(videoId);
     }
+  });
+
+  room.chat.on('end', () => {
+    broadcast(room, { type: 'STATUS', videoId, status: 'stream ended' });
+    if (rooms.get(videoId) === room) closeRoom(videoId);
   });
 
   room.chat.start().then((ok) => {
